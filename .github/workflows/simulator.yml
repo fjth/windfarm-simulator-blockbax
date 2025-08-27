@@ -24,6 +24,6 @@ jobs:
         env:
           BLOCKBAX_URL: ${{ secrets.BLOCKBAX_URL }}
           BLOCKBAX_TOKEN: ${{ secrets.BLOCKBAX_TOKEN }}
+          PYTHONPATH: src
         run: |
-          export PYTHONPATH=src
-          python src/windfarm_sim/app.py --once
+          python -m windfarm_sim.app --once
