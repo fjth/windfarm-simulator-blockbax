@@ -85,6 +85,9 @@ def make_turbine_measurements(
     weatherapi_key: str | None,
     weather_location: str | None,
     include_theoretical: bool,
+    emit_state_metrics: bool,
+    state4_curtail_pct: float,
+    state4_curtail_jitter: float,
 ) -> List[Dict]:
     ts = dt.datetime.strptime(ts_iso, "%Y-%m-%dT%H:%M:%SZ")
     # Base wind: WeatherAPI (if key present), otherwise synthetic
@@ -100,8 +103,23 @@ def make_turbine_measurements(
         # Per-turbine local perturbation
         local_v = max(0.0, base + np.random.normal(0, 0.6))
         p_theory = theoretical_power_mw(local_v, rated_power_mw, cut_in, rated_v, cut_out)
-        p_actual = 0.0 if state != 1 else actual_from_theoretical(p_theory)
 
+        # Apply operating state effects to actual power and emit state flags
+        curtail_pct_used = max(0.0, min(1.0, state4_curtail_pct + np.random.uniform(-state4_curtail_jitter, state4_curtail_jitter)))
+        if state == 1:
+            p_actual = actual_from_theoretical(p_theory)
+        elif state == 2:  # Stopped / Standby
+            p_actual = 0.0
+        elif state == 3:  # Fault / Alarmed
+            p_actual = 0.0
+        elif state == 4:  # Curtailment
+            p_actual = actual_from_theoretical(p_theory) * (1.0 - curtail_pct_used)
+        elif state == 5:  # Maintenance / Manual stop
+            p_actual = 0.0
+        else:
+            p_actual = actual_from_theoretical(p_theory)
+
+        # Base metrics
         m.append({"ingestionId": build_id(ingestion_prefix, turb_code, "OperatingState"),
                   "value": int(state), "timestamp": ts_iso})
         m.append({"ingestionId": build_id(ingestion_prefix, turb_code, "WindSpeed_ms"),
@@ -112,6 +130,23 @@ def make_turbine_measurements(
         if include_theoretical:
             m.append({"ingestionId": build_id(ingestion_prefix, turb_code, "TheoreticalPower_MW"),
                       "value": round(p_theory, 3), "timestamp": ts_iso})
+
+        # Optional explicit state flags to make dashboards self-explanatory
+        if emit_state_metrics:
+            if state == 2:
+                m.append({"ingestionId": build_id(ingestion_prefix, turb_code, "StoppedStandby"),
+                          "value": 1, "timestamp": ts_iso})
+            elif state == 3:
+                m.append({"ingestionId": build_id(ingestion_prefix, turb_code, "FaultActive"),
+                          "value": 1, "timestamp": ts_iso})
+            elif state == 4:
+                m.append({"ingestionId": build_id(ingestion_prefix, turb_code, "CurtailmentActive"),
+                          "value": 1, "timestamp": ts_iso})
+                m.append({"ingestionId": build_id(ingestion_prefix, turb_code, "CurtailmentPct"),
+                          "value": round(curtail_pct_used * 100.0, 1), "timestamp": ts_iso})
+            elif state == 5:
+                m.append({"ingestionId": build_id(ingestion_prefix, turb_code, "MaintenanceActive"),
+                          "value": 1, "timestamp": ts_iso})
     return m
 
 def post_to_blockbax(url: str, token: str, payload: Dict, dry_run: bool) -> None:
@@ -134,6 +169,10 @@ def post_to_blockbax(url: str, token: str, payload: Dict, dry_run: bool) -> None
         raise SystemExit(f"POST failed {r.status_code} – {snippet}")
 
 def main():
+    # Operating state realism knobs
+    emit_state_metrics = os.getenv("EMIT_STATE_METRICS", "true").lower() == "true"
+    state4_curtail_pct = float(os.getenv("STATE4_CURT_PCT", "0.30"))   # 30% reduction by default
+    state4_curtail_jitter = float(os.getenv("STATE4_CURT_JITTER", "0.05"))  # ±5% randomization per turbine
     load_dotenv(dotenv_path=os.environ.get("ENV_PATH") or ".env")
 
     url = os.getenv("BLOCKBAX_URL")
@@ -203,7 +242,8 @@ def main():
         measurements = make_turbine_measurements(
             ts_iso, turbine_ids, ingestion_prefix,
             rated_power, cut_in, rated_v, cut_out,
-            base_wind_ms, wx_key, wx_loc, include_theoretical
+            base_wind_ms, wx_key, wx_loc, include_theoretical,
+            emit_state_metrics, state4_curtail_pct, state4_curtail_jitter
         )
 
         # ---- Rollups: Park (Windfarm) level
