@@ -203,6 +203,12 @@ def main():
     pf_nom = float(os.getenv("OSS_PF_NOM", "0.97"))           # power factor
     include_string_sums = os.getenv("INCLUDE_STRING_SUMS", "false").lower() == "true"
 
+    # Grid/voltage variability & OSS trip injection (to make OSS alarms observable)
+    hv_high_pct = float(os.getenv("HV_HIGH_PCT", "1.01"))          # high-voltage threshold as multiplier of nominal (e.g., 1.01 = +1%)
+    hv_noise_kv = float(os.getenv("HV_NOISE_KV", "0.5"))            # random voltage noise sigma in kV
+    oss_trip_prob = float(os.getenv("OSS_TRIP_PROB", "0.03"))       # per-batch probability to start an OSS trip event
+    oss_trip_duration = int(os.getenv("OSS_TRIP_DURATION", "2"))     # duration in batches (15 min each)
+
     # Alarm sensitivity knobs (to avoid false 3911s due to rounding near cut-in)
     cb_power_threshold_mw = float(os.getenv("CB_OPENED_POWER_THRESHOLD_MW", "0.01"))  # treat <= 20 kW as effectively zero
     cb_wind_margin_ms = float(os.getenv("CB_WIND_MARGIN_MS", "0.3"))                   # require wind a bit above cut-in
@@ -227,6 +233,7 @@ def main():
         "turb_zero_counts": {},   # per-turbine consecutive zero-power with wind>cut-in & op=1
         "oss_export_zero_count": 0,
         "last_export_mw": None,
+        "oss_trip_left": 0,
     }
 
     def add_alarm(meas_list: List[Dict], subject_code: str, alarm_code: str, active: int, ts_iso: str):
@@ -326,14 +333,26 @@ def main():
                     "timestamp": ts_iso
                 })
 
-        # ---- OSS metrics (derived from park export)
-        export_mw = max(0.0, park_p_mw * (1.0 - loss_pct))
+        # ---- OSS metrics (derived from park export) + optional breaker trip injection
+        # Decide if an OSS trip is active (either continuing or starting now)
+        trip_active = False
+        if state["oss_trip_left"] > 0:
+            state["oss_trip_left"] -= 1
+            trip_active = True
+        else:
+            if oss_trip_prob > 0 and random.random() < oss_trip_prob:
+                state["oss_trip_left"] = max(0, oss_trip_duration - 1)
+                trip_active = True
+
+        export_base_mw = max(0.0, park_p_mw * (1.0 - loss_pct))
+        export_mw = 0.0 if trip_active else export_base_mw
+
         load_pct = 0.0 if rated_mva <= 0 or pf_nom <= 0 else (export_mw / (rated_mva * pf_nom)) * 100.0
         # Reactive from PF: Q = P * tan(acos(pf))
         pf_clamped = max(0.0, min(1.0, pf_nom))
         reactive_mvar = export_mw * math.tan(math.acos(pf_clamped))
-        # Bus voltage with tiny droop and noise
-        bus_kv = kv_nom * (1.0 - 0.002 * (load_pct / 100.0)) + np.random.normal(0, 0.03)
+        # Bus voltage with droop and symmetric noise (now allows excursions above nominal)
+        bus_kv = kv_nom * (1.0 - 0.002 * (load_pct / 100.0)) + np.random.normal(0.0, hv_noise_kv)
         availability = 1 if park_p_mw > 0 else 0
 
         # ---- Alarms (deduced from existing metrics)
@@ -386,13 +405,14 @@ def main():
             add_alarm(measurements, s_code, "4795_StringStateTimeout", 1 if offline else 0, ts_iso)
 
         # OSS/grid-side alarms
-        v_hi = kv_nom * 1.025
+        v_hi = kv_nom * hv_high_pct
         v_lo = kv_nom * 0.97
-        hvcb_error = (export_mw <= 0.1 and park_p_mw > 5.0 and (65.0 <= bus_kv <= 67.0))
+        # HVCB error when export is (near) zero while park producing OR an injected trip is active, with nominal voltage
+        hvcb_error = ((export_mw <= 0.1 or trip_active) and park_p_mw > 5.0 and (65.0 <= bus_kv <= 67.0))
         add_alarm(measurements, oss_code, "3741_HVCBError", 1 if hvcb_error else 0, ts_iso)
 
         # 3739 – HVCBDisconnectError (export zero persists ≥2 intervals with park producing and voltage nominal)
-        if export_mw == 0.0 and park_p_mw > 5.0 and (65.0 <= bus_kv <= 67.0):
+        if (export_mw == 0.0 or trip_active) and park_p_mw > 5.0 and (65.0 <= bus_kv <= 67.0):
             state["oss_export_zero_count"] += 1
         else:
             state["oss_export_zero_count"] = 0
