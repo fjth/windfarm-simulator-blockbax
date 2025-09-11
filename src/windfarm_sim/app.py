@@ -88,14 +88,25 @@ def make_turbine_measurements(
     emit_state_metrics: bool,
     state4_curtail_pct: float,
     state4_curtail_jitter: float,
+    hub_height_m: float,
+    ref_height_m: float,
+    shear_alpha: float,
+    offshore_wind_bias: float,
 ) -> List[Dict]:
     ts = dt.datetime.strptime(ts_iso, "%Y-%m-%dT%H:%M:%SZ")
-    # Base wind: WeatherAPI (if key present), otherwise synthetic
+    # Base wind at ~10 m AGL: WeatherAPI (if key present), otherwise synthetic
     if weatherapi_key:
-        base = fetch_weatherapi_wind_ms(weatherapi_key, weather_location)
-        base = base if base is not None else synthetic_wind_ms(ts, base_wind_ms)
+        base10 = fetch_weatherapi_wind_ms(weatherapi_key, weather_location)
+        base10 = base10 if base10 is not None else synthetic_wind_ms(ts, base_wind_ms)
     else:
-        base = synthetic_wind_ms(ts, base_wind_ms)
+        base10 = synthetic_wind_ms(ts, base_wind_ms)
+
+    # Convert to hub-height using power-law wind profile and apply optional offshore bias
+    try:
+        hub_factor = (hub_height_m / max(0.1, ref_height_m)) ** shear_alpha
+    except Exception:
+        hub_factor = 1.0
+    base = max(0.0, base10 * hub_factor * offshore_wind_bias)
 
     m: List[Dict] = []
     for turb_code in ids:
@@ -196,6 +207,12 @@ def main():
     # Default to the windfarm offshore coords if no explicit WEATHER_LOCATION is provided
     wx_loc = os.getenv("WEATHER_LOCATION") or "52.700727,4.268795"
 
+    # Hub-height wind correction (convert 10 m winds → hub height)
+    hub_height_m = float(os.getenv("HUB_HEIGHT_M", "110"))          # typical offshore hub height
+    ref_height_m = float(os.getenv("REF_HEIGHT_M", "10"))            # WeatherAPI wind is ~10 m AGL
+    shear_alpha = float(os.getenv("SHEAR_ALPHA", "0.11"))            # sea surface shear exponent (~0.11)
+    offshore_wind_bias = float(os.getenv("OFFSHORE_WIND_BIAS", "1.0"))  # optional overall multiplier
+
     # OSS and rollup configuration
     loss_pct = float(os.getenv("OSS_LOSS_PCT", "0.03"))       # 3% default losses
     kv_nom = float(os.getenv("OSS_NOMINAL_KV", "66"))         # kV
@@ -250,7 +267,8 @@ def main():
             ts_iso, turbine_ids, ingestion_prefix,
             rated_power, cut_in, rated_v, cut_out,
             base_wind_ms, wx_key, wx_loc, include_theoretical,
-            emit_state_metrics, state4_curtail_pct, state4_curtail_jitter
+            emit_state_metrics, state4_curtail_pct, state4_curtail_jitter,
+            hub_height_m, ref_height_m, shear_alpha, offshore_wind_bias
         )
 
         # ---- Rollups: Park (Windfarm) level
