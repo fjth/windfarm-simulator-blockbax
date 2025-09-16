@@ -45,15 +45,22 @@ def composition(site_code: str, turbine_count: int, per_string: int) -> Dict:
         data["map_turbine_to_string"][turb] = data["strings"][sidx - 1]
     return data
 
-def fetch_weatherapi_wind_ms(api_key: str, location: str) -> float | None:
+def fetch_weatherapi_wind_ms(api_key: str, location: str, gust_blend: float = 0.5) -> float | None:
+    """Return an effective 10 m wind speed (m/s) using WeatherAPI sustained and gust.
+    gust_blend in [0,1]: 0 = sustained only, 1 = full gust."""
     try:
         url = f"https://api.weatherapi.com/v1/current.json?key={api_key}&q={location}&aqi=no"
         r = requests.get(url, timeout=10)
         r.raise_for_status()
         j = r.json()
-        # WeatherAPI gives kph; convert to m/s
-        kph = float(j["current"]["wind_kph"])
-        return kph / 3.6
+        cur = j.get("current", {})
+        wind_kph = float(cur.get("wind_kph", 0.0))
+        gust_kph = float(cur.get("gust_kph", wind_kph))
+        wind_ms = wind_kph / 3.6
+        gust_ms = gust_kph / 3.6
+        g = max(0.0, min(1.0, gust_blend))
+        eff10 = wind_ms + g * (gust_ms - wind_ms)
+        return max(0.0, eff10)
     except Exception:
         return None
 
@@ -92,11 +99,13 @@ def make_turbine_measurements(
     ref_height_m: float,
     shear_alpha: float,
     offshore_wind_bias: float,
+    state1_prob: float,
+    gust_blend: float,
 ) -> List[Dict]:
     ts = dt.datetime.strptime(ts_iso, "%Y-%m-%dT%H:%M:%SZ")
-    # Base wind at ~10 m AGL: WeatherAPI (if key present), otherwise synthetic
+    # Base wind at ~10 m AGL from WeatherAPI (sustained/gust blend) or synthetic fallback
     if weatherapi_key:
-        base10 = fetch_weatherapi_wind_ms(weatherapi_key, weather_location)
+        base10 = fetch_weatherapi_wind_ms(weatherapi_key, weather_location, gust_blend)
         base10 = base10 if base10 is not None else synthetic_wind_ms(ts, base_wind_ms)
     else:
         base10 = synthetic_wind_ms(ts, base_wind_ms)
@@ -110,7 +119,11 @@ def make_turbine_measurements(
 
     m: List[Dict] = []
     for turb_code in ids:
-        state = pick_operating_state()
+        # Draw operating state with configurable probability for state=1 (OK)
+        if random.random() < max(0.0, min(1.0, state1_prob)):
+            state = 1
+        else:
+            state = random.choices([2, 3, 4, 5], weights=[3, 3, 2, 2], k=1)[0]
         # Per-turbine local perturbation
         local_v = max(0.0, base + np.random.normal(0, 0.6))
         p_theory = theoretical_power_mw(local_v, rated_power_mw, cut_in, rated_v, cut_out)
@@ -213,6 +226,9 @@ def main():
     shear_alpha = float(os.getenv("SHEAR_ALPHA", "0.11"))            # sea surface shear exponent (~0.11)
     offshore_wind_bias = float(os.getenv("OFFSHORE_WIND_BIAS", "1.0"))  # optional overall multiplier
 
+    # Weather realism knobs (simple, no extra metrics)
+    gust_blend = float(os.getenv("GUST_BLEND", "0.5"))  # 0=sustained only, 1=use full gust
+
     # OSS and rollup configuration
     loss_pct = float(os.getenv("OSS_LOSS_PCT", "0.03"))       # 3% default losses
     kv_nom = float(os.getenv("OSS_NOMINAL_KV", "66"))         # kV
@@ -263,12 +279,15 @@ def main():
 
     def send_now():
         ts_iso = now_utc_iso()
+        # STATE1_PROB is used for operating state realism (default 0.96)
+        state1_prob = float(os.getenv("STATE1_PROB", "0.96"))
         measurements = make_turbine_measurements(
             ts_iso, turbine_ids, ingestion_prefix,
             rated_power, cut_in, rated_v, cut_out,
             base_wind_ms, wx_key, wx_loc, include_theoretical,
             emit_state_metrics, state4_curtail_pct, state4_curtail_jitter,
-            hub_height_m, ref_height_m, shear_alpha, offshore_wind_bias
+            hub_height_m, ref_height_m, shear_alpha, offshore_wind_bias,
+            state1_prob, gust_blend
         )
 
         # ---- Rollups: Park (Windfarm) level
